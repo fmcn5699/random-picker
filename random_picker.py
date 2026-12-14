@@ -394,27 +394,68 @@ def _fwd(p):
         return str(p).replace("\\", "/")
 
 
-def write_fmcn():
-    """锁死 5 个键，只更新数值；不认识的键丢掉；坏了直接覆盖；UTF-8"""
-    ensure_dirs()
-    old = {}
+TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+TS_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+
+
+def _parse_ts(s):
+    """只认标准的 YYYY-MM-DDTHH:MM:SS；任何非标准写法一律判为异常"""
+    if not isinstance(s, str) or not TS_PATTERN.match(s.strip()):
+        return None
+    try:
+        return time.strptime(s.strip(), TS_FORMAT)
+    except Exception:
+        return None
+
+
+def _valid_m(old_m, t_now, t_struct):
+    """m 必须是标准时间格式，且不得晚于 t；否则视为异常"""
+    st = _parse_ts(old_m)
+    if st is None:
+        return False, t_now
+    try:
+        if st > t_struct:
+            return False, t_now
+    except Exception:
+        return False, t_now
+    return True, old_m.strip()
+
+
+def read_fmcn():
+    """读旧记录，读不出来就返回空字典"""
     try:
         with open(FMCN, "r", encoding="utf-8") as f:
             v = json.load(f)
         if isinstance(v, dict):
-            old = v
+            return v
     except Exception:
-        old = {}
-    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        pass
+    return {}
+
+
+def write_fmcn():
+    """本次打开只把 c 加 1（进程内重复调用不再累加）；
+    m 若是非标准时间格式或晚于 t，一律重置为当前 t。锁死 5 个键，UTF-8 原子写。"""
+    ensure_dirs()
+    if getattr(write_fmcn, "_done", False):
+        return _fmcn_data()
+    write_fmcn._done = True
+
+    old = read_fmcn()
+    t_struct = time.localtime()
+    now = time.strftime(TS_FORMAT, t_struct)
     try:
         cnt = int(old.get("c", 0)) + 1
     except Exception:
         cnt = 1
+    ok_m, m_val = _valid_m(old.get("m"), now, t_struct)
+    if not ok_m and old.get("m") not in (None, ""):
+        SYS_LANG_DEBUG.append("fmcn m reset: %r -> %s" % (old.get("m"), now))
     data = {
         "t": now,
         "v": APP_EN,
         "s": _fwd(sys.argv[0] if sys.argv else os.path.abspath(__file__)),
-        "m": str(old.get("m") or now),
+        "m": m_val,
         "c": cnt,
     }
     tmp = FMCN + ".tmp"
@@ -428,6 +469,11 @@ def write_fmcn():
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+    return data
+
+
+def _fmcn_data():
+    return read_fmcn()
 
 
 def load_ui():
@@ -1607,7 +1653,7 @@ class PickerApp:
         save_ui({"lang": self.lang, "multi_count": self.multi_count,
                  "multi_dedup": self.multi_dedup, "geom": self.root.geometry()})
         try:
-            write_fmcn()
+            write_fmcn()      # 进程内幂等，关闭时不会再把 c 加一次
         except Exception:
             pass
         if self.dirty and any(it["name"].strip() or it["prob"] for it in self.items):
